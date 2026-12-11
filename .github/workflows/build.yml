@@ -16,55 +16,26 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # full history, needed to know which upload is the newest
 
       - name: Locate or unpack project
         id: locate
         run: |
-          # Picks the most recently uploaded source: a loose project folder or a .zip.
-          # Zips may contain the project directly or inside one top-level folder.
-          BEST_KIND=""; BEST_PATH=""; BEST_TS=-1
-
-          ts_file() { local t; t=$(git log -1 --format=%ct -- "$1" 2>/dev/null || true); echo "${t:-0}"; }
-          ts_dir()  { local t; t=$(git log -1 --format=%ct -- "$1" ':(exclude)*.zip' ':(exclude).github' 2>/dev/null || true); echo "${t:-0}"; }
-
-          # 1) loose project files already in the repo
-          while IFS= read -r f; do
-            d=$(dirname "$f"); t=$(ts_dir "$d")
-            echo "project folder: $d  (last change: $t)"
-            if [ "$t" -gt "$BEST_TS" ]; then BEST_KIND=dir; BEST_PATH="$d"; BEST_TS=$t; fi
-          done < <(find . -maxdepth 3 \( -path ./.git -o -path ./_unpacked \) -prune -o -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -print | sort)
-
-          # 2) zip files (version order, so a higher number wins a tie)
-          while IFS= read -r z; do
-            t=$(ts_file "$z")
-            echo "zip file: $z  (last change: $t)"
-            if [ "$t" -ge "$BEST_TS" ]; then BEST_KIND=zip; BEST_PATH="$z"; BEST_TS=$t; fi
-          done < <(find . -maxdepth 2 \( -path ./.git -o -path ./_unpacked \) -prune -o -type f -iname '*.zip' -print | sort -V)
-
-          if [ -z "$BEST_KIND" ]; then
+          SETTINGS=$(find . -maxdepth 3 -name settings.gradle.kts | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            ZIP=$(find . -maxdepth 2 -iname "*.zip" | sort -V | tail -n 1)
+            if [ -n "$ZIP" ]; then
+              echo "Unpacking $ZIP"
+              mkdir -p _unpacked
+              unzip -q -o "$ZIP" -d _unpacked
+              SETTINGS=$(find _unpacked -maxdepth 3 -name settings.gradle.kts | head -n 1)
+            fi
+          fi
+          if [ -z "$SETTINGS" ]; then
             echo "No project found. Upload the zip or the project files." >&2
             exit 1
           fi
-          echo "Using $BEST_KIND: $BEST_PATH"
-
-          if [ "$BEST_KIND" = "zip" ]; then
-            rm -rf _unpacked && mkdir -p _unpacked
-            unzip -q -o "$BEST_PATH" -d _unpacked || [ $? -eq 1 ]   # exit 1 = harmless warning
-            SETTINGS=$(find _unpacked -maxdepth 4 -path '*/__MACOSX' -prune -o -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -print \
-              | awk -F/ '{print NF" "$0}' | sort -n | sed -n '1p' | cut -d' ' -f2-)
-            if [ -z "$SETTINGS" ]; then
-              echo "The zip has no settings.gradle.kts inside: $BEST_PATH" >&2
-              exit 1
-            fi
-            DIR=$(dirname "$SETTINGS")
-          else
-            DIR="$BEST_PATH"
-          fi
-
+          DIR=$(dirname "$SETTINGS")
           echo "Project dir: $DIR"
-          ls -la "$DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
@@ -83,7 +54,16 @@ jobs:
 
       - name: Build debug APK
         working-directory: ${{ steps.locate.outputs.dir }}
-        run: gradle assembleDebug --stacktrace --no-daemon --console=plain
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --no-daemon --console=plain 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          echo "===== ERRORS ====="
+          grep -E "^e: |error:|What went wrong|AAPT" -A2 build.log | head -60 || true
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
